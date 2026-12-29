@@ -53,6 +53,17 @@ func w5MerLookup(d *merDiagram) (w5MerSrc, bool) {
 	return s, ok
 }
 
+// w5MerUnregister drops d from the morph source map when its diagram is
+// evicted from m2Bm.cache so the diagram and its SVG DOM tree can be freed.
+func w5MerUnregister(d *merDiagram) {
+	if d == nil {
+		return
+	}
+	w5MerReg.Lock()
+	delete(w5MerReg.m, d)
+	w5MerReg.Unlock()
+}
+
 type w5MerState struct {
 	runs map[*msgMdBlock]*w5MerRun
 }

@@ -38,6 +38,7 @@ type m2BmThread struct {
 	worker  js.Value
 	answers chan m2BmAnswer
 	funcs   []js.Func
+	closed  bool
 }
 
 func m2BmLoad() (eng m2BmEngine, err error) {
@@ -50,6 +51,7 @@ func m2BmLoad() (eng m2BmEngine, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer zr.Close()
 	src, err := io.ReadAll(zr)
 	if err != nil {
 		return nil, err
@@ -96,9 +98,20 @@ func (t *m2BmThread) render(code string, streaming bool) (svg string, err error,
 	case <-time.After(10 * time.Second):
 		err = errors.New("m2: mermaid layout timed out")
 	}
+	t.close()
+	return "", err, true
+}
+
+func (t *m2BmThread) close() {
+	if t.closed {
+		return
+	}
+	t.closed = true
 	t.worker.Call("terminate")
 	for _, f := range t.funcs {
 		f.Release()
 	}
-	return "", err, true
+	t.funcs = nil
 }
+
+func m2BmAfterUnload() {}

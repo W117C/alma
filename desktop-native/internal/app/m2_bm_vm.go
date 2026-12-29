@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"time"
 
 	"github.com/dop251/goja"
@@ -28,6 +29,7 @@ func m2BmLoad() (m2BmEngine, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer zr.Close()
 	src, err := io.ReadAll(zr)
 	if err != nil {
 		return nil, err
@@ -68,4 +70,15 @@ func (e *m2BmVM) render(code string, streaming bool) (svg string, err error, bro
 		return "", err, false
 	}
 	return v.String(), nil, false
+}
+
+func (e *m2BmVM) close() {
+	e.vm = nil
+	e.fn = nil
+}
+
+// m2BmAfterUnload returns the freed goja VM pages to the OS, matching
+// localembed's idle model unload.
+func m2BmAfterUnload() {
+	debug.FreeOSMemory()
 }

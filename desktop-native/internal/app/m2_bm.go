@@ -41,7 +41,14 @@ var m2Bm struct {
 	pending int
 }
 
-const m2BmCacheMax = 96
+const (
+	m2BmCacheMax = 96
+	// m2BmIdleTimeout is how long the Mermaid layout engine stays warm after
+	// its last render before unloading to release its JS VM (~48 MB of live
+	// Go heap on desktop) or browser Web Worker on WebAssembly. Rendered
+	// diagrams stay in m2Bm.cache; a later uncached diagram reloads on demand.
+	m2BmIdleTimeout = 2 * time.Minute
+)
 
 // m2BmErr is the last error of the engine, for tests.
 var m2BmErr error
@@ -87,21 +94,7 @@ func m2BmRequest(code string, streaming bool, wake func()) *m2BmEntry {
 	}
 	m2Bm.cache[k] = e
 	m2Bm.order = append(m2Bm.order, k)
-	for len(m2Bm.order) > m2BmCacheMax {
-		old := m2Bm.order[0]
-		m2Bm.order = m2Bm.order[1:]
-		if o := m2Bm.cache[old]; o != nil {
-			select {
-			case <-o.done:
-				delete(m2Bm.cache, old)
-			default:
-				m2Bm.order = append(m2Bm.order, old) // still running: keep it
-			}
-		}
-		if len(m2Bm.order) > 4*m2BmCacheMax {
-			break
-		}
-	}
+	m2BmEvictLocked()
 	m2Bm.pending++
 	select {
 	case m2Bm.jobs <- e:
@@ -113,31 +106,108 @@ func m2BmRequest(code string, streaming bool, wake func()) *m2BmEntry {
 	return e
 }
 
+// m2BmEvictLocked drops the oldest completed cache entries past m2BmCacheMax
+// and unregisters their diagrams from w5MerReg so evicted SVG DOM trees can be
+// collected (caller holds m2Bm.mu).
+func m2BmEvictLocked() {
+	for len(m2Bm.order) > m2BmCacheMax {
+		old := m2Bm.order[0]
+		m2Bm.order = m2Bm.order[1:]
+		if o := m2Bm.cache[old]; o != nil {
+			select {
+			case <-o.done:
+				delete(m2Bm.cache, old)
+				for _, d := range o.ds {
+					w5MerUnregister(d)
+				}
+			default:
+				m2Bm.order = append(m2Bm.order, old) // still running: keep it
+			}
+		}
+		if len(m2Bm.order) > 4*m2BmCacheMax {
+			break
+		}
+	}
+}
+
 // m2BmEngine runs the renderer: in goja (m2_bm_vm.go), in a page in a
 // thread of the browser's (m2_bm_js.go).
 type m2BmEngine interface {
 	// render returns the SVG of code. A broken engine is not used again.
 	render(code string, streaming bool) (svg string, err error, broken bool)
+	// close releases the engine's resources when unloaded on idle or broken.
+	close()
 }
 
-// m2BmWorker renders the queued sources in one engine.
-func m2BmWorker(jobs chan *m2BmEntry) {
+// m2BmWorker renders the queued sources in one engine, unloading it after
+// m2BmIdleTimeout without work so the JS runtime does not stay resident.
+func m2BmWorker(jobs <-chan *m2BmEntry) {
+	m2BmRunWorker(jobs, m2BmIdleTimeout, m2BmLoad, m2BmAfterUnload)
+}
+
+func m2BmRunWorker(jobs <-chan *m2BmEntry, idle time.Duration, load func() (m2BmEngine, error), afterUnload func()) {
 	var eng m2BmEngine
-	for e := range jobs {
+	var timer *time.Timer
+	var idleCh <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			idleCh = nil
+		}
+	}
+	defer func() {
+		stopTimer()
+		if eng != nil {
+			eng.close()
+			eng = nil
+		}
+	}()
+	for {
+		var e *m2BmEntry
+		var ok bool
+		select {
+		case e, ok = <-jobs:
+			if !ok {
+				return
+			}
+			stopTimer()
+		case <-idleCh:
+			timer = nil
+			idleCh = nil
+			if eng != nil {
+				eng.close()
+				eng = nil
+				if afterUnload != nil {
+					afterUnload()
+				}
+			}
+			continue
+		}
 		svg := ""
 		if eng == nil {
 			var err error
-			if eng, err = m2BmLoad(); err != nil {
+			if eng, err = load(); err != nil {
+				m2Bm.mu.Lock()
 				m2BmErr = err
+				m2Bm.mu.Unlock()
 				eng = nil
 			}
 		}
 		if eng != nil {
 			s, err, broken := eng.render(m2BmLinks(e.code), e.streaming)
 			if err != nil {
+				m2Bm.mu.Lock()
 				m2BmErr = err
+				m2Bm.mu.Unlock()
 			}
 			if broken {
+				eng.close()
 				eng = nil // another next time
 			}
 			svg = s
@@ -155,6 +225,10 @@ func m2BmWorker(jobs chan *m2BmEntry) {
 		m2Bm.mu.Unlock()
 		for _, w := range wakes {
 			w()
+		}
+		if eng != nil && idle > 0 {
+			timer = time.NewTimer(idle)
+			idleCh = timer.C
 		}
 	}
 }
